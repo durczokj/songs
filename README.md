@@ -14,8 +14,17 @@ brew install ffmpeg yt-dlp node
 songs setup-browser
 ```
 
-`brew install songs` installs Java 25. The other tools are installed
-separately because Homebrew may otherwise try to compile large dependency trees, especially on Intel Macs.
+On Apple Silicon, `brew install songs` installs Java 25 automatically. On
+Intel Macs Homebrew can no longer build Java, so install a prebuilt one first:
+
+```bash
+brew install --cask temurin@25
+```
+
+Without Java 25 or newer, `brew install songs` stops with this instruction on
+Intel Macs. The `songs` command shows the same instruction if Java goes missing
+later. The other tools are installed separately because Homebrew may otherwise
+try to compile large dependency trees, especially on Intel Macs.
 
 Check everything is installed:
 
