@@ -77,6 +77,21 @@ public class YouTubeAudioProvider implements AudioProvider {
     }
   }
 
+  static List<String> buildDownloadCommand(YtDlpConfig config, Path outputDir, String url) {
+    return List.of(
+        config.binaryPath(),
+        "--quiet",
+        "--no-warnings",
+        "-x",
+        "--audio-format",
+        config.format().ytDlpName(),
+        "-o",
+        outputDir.resolve(config.outputTemplate()).toString(),
+        "--print",
+        "after_move:filepath",
+        url);
+  }
+
   @Override
   public DownloadResult downloadOne(TrackResolution resolution, Path outputDir) {
     if (!(resolution instanceof TrackResolution.Resolved resolved)) {
@@ -87,19 +102,7 @@ public class YouTubeAudioProvider implements AudioProvider {
     }
     logger.info("Downloading {} to {}", resolved.track(), outputDir);
 
-    List<String> command =
-        List.of(
-            config.binaryPath(),
-            "--quiet",
-            "--no-warnings",
-            "-x",
-            "--audio-format",
-            "mp3",
-            "-o",
-            outputDir.resolve(config.outputTemplate()).toString(),
-            "--print",
-            "after_move:filepath",
-            resolved.ref().url());
+    List<String> command = buildDownloadCommand(config, outputDir, resolved.ref().url());
 
     try {
       Process process = new ProcessBuilder(command).start();

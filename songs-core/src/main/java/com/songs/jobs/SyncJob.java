@@ -1,6 +1,6 @@
 package com.songs.jobs;
 
-public record SyncJob(String name, String source, String target) {
+public record SyncJob(String name, String source, String target, TargetOptions targetOptions) {
   public SyncJob {
     requireNonBlank(name, "name");
     if (name.chars().anyMatch(Character::isWhitespace) || name.contains("/")) {
@@ -10,12 +10,16 @@ public record SyncJob(String name, String source, String target) {
     requireNonBlank(target, "target");
   }
 
+  public SyncJob(String name, String source, String target) {
+    this(name, source, target, null);
+  }
+
   public static SyncJob of(String name, JobSpec spec) {
-    return new SyncJob(name, spec.source(), spec.target());
+    return new SyncJob(name, spec.source(), spec.target(), spec.targetOptions());
   }
 
   public JobSpec spec() {
-    return new JobSpec(source, target);
+    return new JobSpec(source, target, targetOptions);
   }
 
   private static void requireNonBlank(String value, String field) {

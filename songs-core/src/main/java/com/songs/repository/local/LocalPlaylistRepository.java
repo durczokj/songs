@@ -20,12 +20,18 @@ import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 public final class LocalPlaylistRepository implements PlaylistReader, PlaylistWriter {
 
   private static final int DEFAULT_CONCURRENCY = 4;
+  private static final List<String> SUPPORTED_EXTENSIONS = List.of(".mp3", ".m4a");
+  private static final String AUDIO_GLOB =
+      SUPPORTED_EXTENSIONS.stream()
+          .map(extension -> extension.substring(1))
+          .collect(Collectors.joining(",", "*.{", "}"));
   private static final Logger logger = LoggerFactory.getLogger(LocalPlaylistRepository.class);
 
   private final AudioProvider audioProvider;
@@ -62,10 +68,10 @@ public final class LocalPlaylistRepository implements PlaylistReader, PlaylistWr
   public Playlist extract(String uri) throws IOException {
     logger.info("Extracting local playlist from {}", uri);
     Path directory = toDirectory(uri);
-    List<Path> mp3s = listMp3Files(directory);
-    List<Track> tracks = new ArrayList<>(mp3s.size());
-    for (Path mp3 : mp3s) {
-      Track track = readTrackWithFallback(mp3);
+    List<Path> files = listAudioFiles(directory);
+    List<Track> tracks = new ArrayList<>(files.size());
+    for (Path file : files) {
+      Track track = readTrackWithFallback(file);
       tracks.add(track);
       logger.debug("Extracted local track: {}", track);
     }
@@ -187,7 +193,13 @@ public final class LocalPlaylistRepository implements PlaylistReader, PlaylistWr
     if (fileName.isEmpty()) {
       fileName = "untitled";
     }
-    return downloadedPath.resolveSibling(fileName + ".mp3");
+    return downloadedPath.resolveSibling(fileName + extensionOf(downloadedPath));
+  }
+
+  private static String extensionOf(Path path) {
+    String fileName = path.getFileName().toString();
+    int dot = fileName.lastIndexOf('.');
+    return dot < 0 ? "" : fileName.substring(dot);
   }
 
   private RemoveResult removeOne(Track track, List<FileEntry> entries) {
@@ -214,31 +226,35 @@ public final class LocalPlaylistRepository implements PlaylistReader, PlaylistWr
   }
 
   private List<FileEntry> loadFileEntries(Path directory) throws IOException {
-    List<Path> mp3s = listMp3Files(directory);
-    List<FileEntry> entries = new ArrayList<>(mp3s.size());
-    for (Path mp3 : mp3s) {
-      entries.add(new FileEntry(mp3, readTrackWithFallback(mp3)));
+    List<Path> files = listAudioFiles(directory);
+    List<FileEntry> entries = new ArrayList<>(files.size());
+    for (Path file : files) {
+      entries.add(new FileEntry(file, readTrackWithFallback(file)));
     }
     return entries;
   }
 
-  private Track readTrackWithFallback(Path mp3) {
+  private Track readTrackWithFallback(Path file) {
     try {
-      return tagReader.readTags(mp3);
+      return tagReader.readTags(file);
     } catch (IOException e) {
-      logger.debug("Could not read tags from {}; using filename fallback", mp3);
-      return trackFromFilename(mp3);
+      logger.debug("Could not read tags from {}; using filename fallback", file);
+      return trackFromFilename(file);
     }
   }
 
   // Parses "Artist - Title.mp3" if a " - " separator is present; otherwise treats the stem as the
   // title.
-  private static Track trackFromFilename(Path mp3) {
-    String fileName = mp3.getFileName().toString();
-    String stem =
-        fileName.toLowerCase().endsWith(".mp3")
-            ? fileName.substring(0, fileName.length() - 4)
-            : fileName;
+  private static Track trackFromFilename(Path file) {
+    String fileName = file.getFileName().toString();
+    String lowerCased = fileName.toLowerCase();
+    String stem = fileName;
+    for (String extension : SUPPORTED_EXTENSIONS) {
+      if (lowerCased.endsWith(extension)) {
+        stem = fileName.substring(0, fileName.length() - extension.length());
+        break;
+      }
+    }
     int sep = stem.indexOf(" - ");
     if (sep > 0) {
       String artist = stem.substring(0, sep).trim();
@@ -248,17 +264,17 @@ public final class LocalPlaylistRepository implements PlaylistReader, PlaylistWr
     return new Track(stem.trim(), "", null, null, null);
   }
 
-  private static List<Path> listMp3Files(Path directory) throws IOException {
-    List<Path> mp3s = new ArrayList<>();
-    try (DirectoryStream<Path> stream = Files.newDirectoryStream(directory, "*.mp3")) {
+  private static List<Path> listAudioFiles(Path directory) throws IOException {
+    List<Path> files = new ArrayList<>();
+    try (DirectoryStream<Path> stream = Files.newDirectoryStream(directory, AUDIO_GLOB)) {
       for (Path path : stream) {
         if (Files.isRegularFile(path)) {
-          mp3s.add(path);
+          files.add(path);
         }
       }
     }
-    mp3s.sort(Comparator.comparing(p -> p.getFileName().toString()));
-    return mp3s;
+    files.sort(Comparator.comparing(p -> p.getFileName().toString()));
+    return files;
   }
 
   private static Path toDirectory(String uri) throws IOException {

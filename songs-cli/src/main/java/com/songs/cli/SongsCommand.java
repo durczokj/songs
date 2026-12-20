@@ -32,9 +32,13 @@ public final class SongsCommand implements Runnable {
     CommandLine.usage(this, System.out);
   }
 
+  static CommandLine commandLine() {
+    return new CommandLine(new SongsCommand()).setCaseInsensitiveEnumValuesAllowed(true);
+  }
+
   public static void main(String[] args) {
     configureLogging(args);
-    int exitCode = new CommandLine(new SongsCommand()).execute(args);
+    int exitCode = commandLine().execute(args);
     System.exit(exitCode);
   }
 

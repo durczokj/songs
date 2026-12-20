@@ -2,6 +2,7 @@ package com.songs.cli;
 
 import com.songs.jobs.ConfigFileJobStore;
 import com.songs.jobs.SyncJob;
+import com.songs.jobs.TargetOptions;
 import java.util.concurrent.Callable;
 import picocli.CommandLine.Command;
 import picocli.CommandLine.Parameters;
@@ -22,6 +23,9 @@ final class JobsGetCommand implements Callable<Integer> {
       System.out.println("name: " + job.name());
       System.out.println("source: " + job.source());
       System.out.println("target: " + job.target());
+      if (job.targetOptions() instanceof TargetOptions.Local local) {
+        System.out.println("downloadFormat: " + local.downloadFormat().ytDlpName());
+      }
       return 0;
     } catch (Exception e) {
       System.err.println("songs jobs get: " + e.getMessage());

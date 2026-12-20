@@ -116,4 +116,45 @@ class SongsCommandTest {
       System.setOut(originalOut);
     }
   }
+
+  @Test
+  void dryRunAcceptsLowerCaseDownloadFormat(@TempDir Path tempDir) throws IOException {
+    Path source = tempDir.resolve("source");
+    Path target = tempDir.resolve("target");
+    Files.createDirectories(source);
+    Files.createDirectories(target);
+    ByteArrayOutputStream output = new ByteArrayOutputStream();
+    PrintStream originalOut = System.out;
+    try {
+      System.setOut(new PrintStream(output));
+      int exitCode =
+          SongsCommand.commandLine()
+              .execute(
+                  "jobs",
+                  "run",
+                  "--dry-run",
+                  "--target-format",
+                  "m4a",
+                  "--source",
+                  source.toUri().toString(),
+                  "--target",
+                  target.toUri().toString());
+
+      assertEquals(0, exitCode);
+      assertTrue(output.toString().contains("unchanged 0  add 0  remove 0"));
+    } finally {
+      System.setOut(originalOut);
+    }
+  }
+
+  @Test
+  void rejectsAnUnsupportedDownloadFormat(@TempDir Path tempDir) {
+    String uri = tempDir.toUri().toString();
+
+    int exitCode =
+        SongsCommand.commandLine()
+            .execute("jobs", "run", "--target-format", "mp4", "--source", uri, "--target", uri);
+
+    assertEquals(2, exitCode);
+  }
 }

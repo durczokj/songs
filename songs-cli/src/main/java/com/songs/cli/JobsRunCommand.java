@@ -12,6 +12,7 @@ import java.io.PrintWriter;
 import java.util.Objects;
 import java.util.concurrent.Callable;
 import picocli.CommandLine.Command;
+import picocli.CommandLine.Mixin;
 import picocli.CommandLine.Option;
 import picocli.CommandLine.Parameters;
 
@@ -35,6 +36,8 @@ final class JobsRunCommand implements Callable<Integer> {
   @Option(names = "--concurrency", description = "Maximum parallel audio operations.")
   Integer concurrency;
 
+  @Mixin LocalTargetOptionsMixin targetOptions;
+
   @Override
   public Integer call() {
     try {
@@ -50,7 +53,7 @@ final class JobsRunCommand implements Callable<Integer> {
       }
       SyncJobRunner runner =
           new SyncJobRunner(
-              RepositoryFactory.create(effectiveConcurrency),
+              RepositoryFactory.create(effectiveConcurrency, job.targetOptions()),
               new com.songs.sync.PlaylistSynchronizer());
       PrintWriter out = new PrintWriter(System.out, true);
       if (dryRun) {
@@ -68,6 +71,14 @@ final class JobsRunCommand implements Callable<Integer> {
   }
 
   private SyncJob resolveJob() throws java.io.IOException {
+    SyncJob job = loadOrInlineJob();
+    if (targetOptions.parsedOptions() == null) {
+      return job;
+    }
+    return new SyncJob(job.name(), job.source(), job.target(), targetOptions.parsedOptions());
+  }
+
+  private SyncJob loadOrInlineJob() throws java.io.IOException {
     if (name != null && (sourceUri != null || targetUri != null)) {
       throw new IllegalArgumentException("provide either a job name or --source/--target");
     }

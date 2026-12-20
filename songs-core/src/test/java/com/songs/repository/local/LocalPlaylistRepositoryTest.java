@@ -10,9 +10,11 @@ import com.songs.model.AudioRef;
 import com.songs.model.DownloadResult;
 import com.songs.model.Playlist;
 import com.songs.model.RemoveResult;
+import com.songs.model.SyncPlan;
 import com.songs.model.Track;
 import com.songs.model.TrackResolution;
 import com.songs.provider.AudioProvider;
+import com.songs.sync.PlaylistSynchronizer;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -107,6 +109,66 @@ class LocalPlaylistRepositoryTest {
   }
 
   // --- addTracks ---
+
+  @Test
+  void extractDiscoversEverySupportedFormat(@TempDir Path tempDir) throws IOException {
+    Path mp3 = tempDir.resolve("a.mp3");
+    Path m4a = tempDir.resolve("b.m4a");
+    Files.createFile(mp3);
+    Files.createFile(m4a);
+    RecordingTagReader tagReader = new RecordingTagReader();
+    tagReader.readCanned =
+        Map.of(mp3, track("Song A", "Artist A"), m4a, track("Song B", "Artist B"));
+
+    LocalPlaylistRepository repo = new LocalPlaylistRepository(new FakeAudioProvider(), tagReader);
+    Playlist playlist = repo.extract(fileUri(tempDir));
+
+    assertEquals(2, playlist.tracks().size());
+    assertEquals("Song B", playlist.tracks().get(1).title());
+  }
+
+  @Test
+  void filenameFallbackStripsAnySupportedExtension(@TempDir Path tempDir) throws IOException {
+    Files.createFile(tempDir.resolve("Queen - Bohemian Rhapsody.m4a"));
+
+    LocalPlaylistRepository repo =
+        new LocalPlaylistRepository(new FakeAudioProvider(), new TagReader());
+    Playlist playlist = repo.extract(fileUri(tempDir));
+
+    Track parsed = playlist.tracks().get(0);
+    assertEquals("Bohemian Rhapsody", parsed.title());
+    assertEquals("Queen", parsed.artist());
+  }
+
+  @Test
+  void existingOtherFormatIsAdoptedRatherThanReDownloaded(@TempDir Path tempDir)
+      throws IOException {
+    Path m4a = tempDir.resolve("Queen - Bohemian Rhapsody.m4a");
+    Files.createFile(m4a);
+    RecordingTagReader tagReader = new RecordingTagReader();
+    tagReader.readCanned = Map.of(m4a, track("Bohemian Rhapsody", "Queen"));
+    LocalPlaylistRepository repo = new LocalPlaylistRepository(new FakeAudioProvider(), tagReader);
+    Playlist source =
+        new Playlist("apple://source", List.of(track("Bohemian Rhapsody", "Queen")), "source");
+
+    SyncPlan plan = new PlaylistSynchronizer().plan(source, repo.extract(fileUri(tempDir)));
+
+    assertEquals(1, plan.unchanged().size());
+    assertTrue(plan.toAdd().isEmpty());
+    assertTrue(plan.toRemove().isEmpty());
+  }
+
+  @Test
+  void addTracksKeepsTheDownloadedExtensionWhenRenaming(@TempDir Path tempDir) {
+    FakeAudioProvider provider = new FakeAudioProvider();
+    provider.downloadExtension = ".m4a";
+
+    LocalPlaylistRepository repo = new LocalPlaylistRepository(provider, new RecordingTagReader());
+    List<AddResult> results = repo.addTracks(fileUri(tempDir), List.of(track("Song", "Artist")));
+
+    AddResult.Added added = assertInstanceOf(AddResult.Added.class, results.get(0));
+    assertTrue(added.addedRef().endsWith(".m4a"), added.addedRef());
+  }
 
   @Test
   void addTracksReturnsAlignedAddedAndWritesTags(@TempDir Path tempDir) {
@@ -267,6 +329,7 @@ class LocalPlaylistRepositoryTest {
     final Map<String, String> downloadFailures = new HashMap<>();
     final List<Track> resolveCalls = new ArrayList<>();
     Function<Track, TrackResolution> resolveOverride;
+    String downloadExtension = ".mp3";
 
     @Override
     public String name() {
@@ -292,7 +355,7 @@ class LocalPlaylistRepositoryTest {
       if (failure != null) {
         return new DownloadResult.DownloadFailed(resolution, failure);
       }
-      Path outputPath = outputDir.resolve(sanitize(track.title()) + ".mp3");
+      Path outputPath = outputDir.resolve(sanitize(track.title()) + downloadExtension);
       try {
         Files.createDirectories(outputDir);
         if (!Files.exists(outputPath)) {

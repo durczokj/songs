@@ -4,8 +4,10 @@ import com.songs.jobs.ConfigFileJobStore;
 import com.songs.jobs.JobStore;
 import com.songs.jobs.SyncJob;
 import com.songs.repository.PlaylistRepositoryRegistry;
+import com.songs.repository.PlaylistWriter;
 import java.util.concurrent.Callable;
 import picocli.CommandLine.Command;
+import picocli.CommandLine.Mixin;
 import picocli.CommandLine.Option;
 import picocli.CommandLine.Parameters;
 
@@ -26,13 +28,15 @@ final class JobsCreateCommand implements Callable<Integer> {
   @Option(names = "--force", description = "Replace an existing job.")
   boolean force;
 
+  @Mixin LocalTargetOptionsMixin targetOptions;
+
   @Override
   public Integer call() {
     try {
-      SyncJob job = new SyncJob(name, sourceUri, targetUri);
       PlaylistRepositoryRegistry registry = RepositoryFactory.create(1);
       registry.readerFor(sourceUri);
-      registry.writerFor(targetUri);
+      PlaylistWriter writer = registry.writerFor(targetUri);
+      SyncJob job = new SyncJob(name, sourceUri, targetUri, targetOptions.resolveFor(writer));
       JobStore store = new ConfigFileJobStore();
       if (!force && store.load(name).isPresent()) {
         System.err.println("songs jobs create: job already exists: " + name);

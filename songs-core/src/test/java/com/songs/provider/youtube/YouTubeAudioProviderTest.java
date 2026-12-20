@@ -6,12 +6,15 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.songs.http.HttpClient;
+import com.songs.model.MediaFormat;
 import com.songs.model.Track;
 import com.songs.model.TrackResolution;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.time.Duration;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 
 class YouTubeAudioProviderTest {
@@ -28,6 +31,25 @@ class YouTubeAudioProviderTest {
   @Test
   void defaultConfigUsesVideoIdForUniqueTemporaryPaths() {
     assertEquals("%(id)s.%(ext)s", new YtDlpConfig().outputTemplate());
+  }
+
+  @Test
+  void buildDownloadCommandUsesTheConfiguredAudioFormat() {
+    List<String> command =
+        YouTubeAudioProvider.buildDownloadCommand(
+            new YtDlpConfig(MediaFormat.M4A), Path.of("/tmp/out"), "https://youtu.be/x");
+
+    assertEquals("m4a", command.get(command.indexOf("--audio-format") + 1));
+    assertTrue(command.contains("https://youtu.be/x"));
+  }
+
+  @Test
+  void buildDownloadCommandDefaultsToMp3() {
+    List<String> command =
+        YouTubeAudioProvider.buildDownloadCommand(
+            new YtDlpConfig(), Path.of("/tmp/out"), "https://youtu.be/x");
+
+    assertEquals("mp3", command.get(command.indexOf("--audio-format") + 1));
   }
 
   @Test
