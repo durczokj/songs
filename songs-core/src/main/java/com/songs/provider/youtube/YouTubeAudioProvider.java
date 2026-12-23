@@ -37,7 +37,7 @@ public class YouTubeAudioProvider implements AudioProvider {
   private static final Pattern VIDEO_ID =
       Pattern.compile("\"videoId\"\\s*:\\s*\"([a-zA-Z0-9_-]{11})\"");
 
-  /** How many search results to keep: the best match plus fallbacks. */
+  /** Most YouTube results tried per track: the resolved link plus fallbacks from a re-search. */
   static final int MAX_CANDIDATES = 3;
 
   /** Attempts per video when YouTube fails with a transient error such as HTTP 403. */
@@ -100,35 +100,38 @@ public class YouTubeAudioProvider implements AudioProvider {
 
   @Override
   public TrackResolution resolveOne(Track track) {
-    String query = buildSearchQuery(track);
-    logger.debug("Searching YouTube for {}", query);
     try {
-      String jsonPayload =
-          MAPPER.writeValueAsString(
-              Map.of(
-                  "context",
-                  Map.of(
-                      "client",
-                      Map.of(
-                          "clientName", "WEB",
-                          "clientVersion", "2.20240101.00.00",
-                          "hl", "en",
-                          "gl", "US")),
-                  "query",
-                  query));
-      String response = httpClient.post(INNERTUBE_SEARCH_URL, jsonPayload, SEARCH_TIMEOUT);
-      List<String> videoUrls = extractWatchUrls(response, MAX_CANDIDATES);
+      List<String> videoUrls = searchWatchUrls(track, 1);
       if (videoUrls.isEmpty()) {
         logger.warn("No YouTube video found for {}", track);
         return new TrackResolution.Failed(track, "No YouTube video found");
       }
-      logger.debug("Resolved {} to {}", track, videoUrls);
-      List<AudioRef> refs = videoUrls.stream().map(url -> new AudioRef(name(), url)).toList();
-      return new TrackResolution.Resolved(track, refs.get(0), refs.subList(1, refs.size()));
+      logger.debug("Resolved {} to {}", track, videoUrls.get(0));
+      return new TrackResolution.Resolved(track, new AudioRef(name(), videoUrls.get(0)));
     } catch (IOException e) {
       logger.warn("YouTube search failed for {}: {}", track, e.getMessage());
       return new TrackResolution.Failed(track, "Search failed: " + e.getMessage());
     }
+  }
+
+  private List<String> searchWatchUrls(Track track, int limit) throws IOException {
+    String query = buildSearchQuery(track);
+    logger.debug("Searching YouTube for {}", query);
+    String jsonPayload =
+        MAPPER.writeValueAsString(
+            Map.of(
+                "context",
+                Map.of(
+                    "client",
+                    Map.of(
+                        "clientName", "WEB",
+                        "clientVersion", "2.20240101.00.00",
+                        "hl", "en",
+                        "gl", "US")),
+                "query",
+                query));
+    String response = httpClient.post(INNERTUBE_SEARCH_URL, jsonPayload, SEARCH_TIMEOUT);
+    return extractWatchUrls(response, limit);
   }
 
   @Override
@@ -139,66 +142,91 @@ public class YouTubeAudioProvider implements AudioProvider {
       return new DownloadResult.DownloadFailed(
           resolution, "Cannot download an unresolved track: " + failed.error());
     }
-    logger.info("Downloading {} to {}", resolved.track(), outputDir);
+    Track track = resolved.track();
+    logger.info("Downloading {} to {}", track, outputDir);
 
-    List<AudioRef> candidates = resolved.candidates();
-    String lastError = null;
-    for (int index = 0; index < candidates.size(); index++) {
-      String url = candidates.get(index).url();
-      if (index > 0) {
-        logger.info(
-            "Trying YouTube result {}/{} for {}: {}",
-            index + 1,
-            candidates.size(),
-            resolved.track(),
-            url);
-      }
-      for (int attempt = 1; attempt <= MAX_ATTEMPTS_PER_VIDEO; attempt++) {
-        Attempt result;
-        try {
-          result = attemptDownload(url, outputDir);
-        } catch (IOException e) {
-          logger.warn("Could not start yt-dlp for {}: {}", resolved.track(), e.getMessage());
-          return new DownloadResult.DownloadFailed(
-              resolution, "Failed to start yt-dlp: " + e.getMessage());
-        } catch (InterruptedException e) {
-          Thread.currentThread().interrupt();
-          logger.warn("Download interrupted for {}", resolved.track());
-          return new DownloadResult.DownloadFailed(resolution, "Interrupted while downloading");
-        }
-
+    try {
+      Set<String> tried = new LinkedHashSet<>();
+      List<String> fallbacks = null;
+      String url = resolved.ref().url();
+      String lastError;
+      while (true) {
+        tried.add(url);
+        Attempt result = downloadWithRetries(track, url, outputDir);
         if (result.outputPath() != null) {
-          logger.info("Downloaded {} to {}", resolved.track(), result.outputPath());
-          return new DownloadResult.Downloaded(resolution, result.outputPath());
+          logger.info("Downloaded {} to {}", track, result.outputPath());
+          // Report the link that actually worked, which may differ from the resolved one.
+          TrackResolution used =
+              url.equals(resolved.ref().url())
+                  ? resolved
+                  : new TrackResolution.Resolved(track, new AudioRef(name(), url));
+          return new DownloadResult.Downloaded(used, result.outputPath());
         }
-
         lastError = result.error();
-        if (!result.transientError() || attempt == MAX_ATTEMPTS_PER_VIDEO) {
-          logger.warn("yt-dlp failed for {} ({}): {}", resolved.track(), url, lastError);
+        if (tried.size() >= MAX_CANDIDATES) {
           break;
         }
-        Duration backoff = retryBackoff.multipliedBy(attempt);
-        logger.info(
-            "yt-dlp hit a transient error for {} (attempt {}/{}); retrying in {}s: {}",
-            resolved.track(),
-            attempt,
-            MAX_ATTEMPTS_PER_VIDEO,
-            backoff.toSeconds(),
-            lastError);
-        try {
-          sleeper.sleep(backoff);
-        } catch (InterruptedException e) {
-          Thread.currentThread().interrupt();
-          return new DownloadResult.DownloadFailed(resolution, "Interrupted while downloading");
+        if (fallbacks == null) {
+          // The resolved link is unusable; search again (once) for other results.
+          fallbacks = fallbackUrls(track);
         }
+        String next = fallbacks.stream().filter(u -> !tried.contains(u)).findFirst().orElse(null);
+        if (next == null) {
+          break;
+        }
+        logger.info("Trying another YouTube result for {}: {}", track, next);
+        url = next;
       }
-    }
 
-    String error =
-        candidates.size() == 1
-            ? lastError
-            : lastError + " (tried " + candidates.size() + " YouTube results)";
-    return new DownloadResult.DownloadFailed(resolution, error);
+      String error =
+          tried.size() == 1
+              ? lastError
+              : lastError + " (tried " + tried.size() + " YouTube results)";
+      return new DownloadResult.DownloadFailed(resolution, error);
+    } catch (IOException e) {
+      logger.warn("Could not start yt-dlp for {}: {}", track, e.getMessage());
+      return new DownloadResult.DownloadFailed(
+          resolution, "Failed to start yt-dlp: " + e.getMessage());
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      logger.warn("Download interrupted for {}", track);
+      return new DownloadResult.DownloadFailed(resolution, "Interrupted while downloading");
+    }
+  }
+
+  private List<String> fallbackUrls(Track track) {
+    try {
+      return searchWatchUrls(track, MAX_CANDIDATES);
+    } catch (IOException e) {
+      logger.warn("YouTube fallback search failed for {}: {}", track, e.getMessage());
+      return List.of();
+    }
+  }
+
+  /** Downloads one video, retrying transient errors such as HTTP 403 with a growing backoff. */
+  private Attempt downloadWithRetries(Track track, String url, Path outputDir)
+      throws IOException, InterruptedException {
+    Attempt result = null;
+    for (int attempt = 1; attempt <= MAX_ATTEMPTS_PER_VIDEO; attempt++) {
+      result = attemptDownload(url, outputDir);
+      if (result.outputPath() != null) {
+        return result;
+      }
+      if (!result.transientError() || attempt == MAX_ATTEMPTS_PER_VIDEO) {
+        break;
+      }
+      Duration backoff = retryBackoff.multipliedBy(attempt);
+      logger.info(
+          "yt-dlp hit a transient error for {} (attempt {}/{}); retrying in {}s: {}",
+          track,
+          attempt,
+          MAX_ATTEMPTS_PER_VIDEO,
+          backoff.toSeconds(),
+          result.error());
+      sleeper.sleep(backoff);
+    }
+    logger.warn("yt-dlp failed for {} ({}): {}", track, url, result.error());
+    return result;
   }
 
   private record Attempt(Path outputPath, String error, boolean transientError) {}
