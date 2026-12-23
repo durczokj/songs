@@ -4,7 +4,6 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
-import com.songs.model.AudioRef;
 import com.songs.model.DownloadResult;
 import com.songs.model.Track;
 import com.songs.model.TrackResolution;
@@ -23,11 +22,12 @@ class YouTubeAudioProviderIntegrationTest {
       throws Exception {
     assumeTrue(isYtDlpAvailable(), "yt-dlp is not installed on this machine");
 
-    YouTubeAudioProvider provider = new YouTubeAudioProvider(null, new YtDlpConfig());
+    YouTubeAudioProvider provider =
+        new YouTubeAudioProvider(new com.songs.http.JdkHttpClient(), new YtDlpConfig());
+    // Its top search result (Fpu5a0Bl8eY) is unavailable, so this also exercises the fallback
+    // to the next search result.
     Track track = new Track("99 Luftballons", "Nena", null, null, null);
-    TrackResolution resolution =
-        new TrackResolution.Resolved(
-            track, new AudioRef("youtube", "https://www.youtube.com/watch?v=Fpu5a0Bl8eY"));
+    TrackResolution resolution = provider.resolveOne(track);
 
     DownloadResult result = provider.downloadOne(resolution, tempDir);
 

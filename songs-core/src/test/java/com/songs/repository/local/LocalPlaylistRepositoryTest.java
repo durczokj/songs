@@ -265,7 +265,8 @@ class LocalPlaylistRepositoryTest {
 
   private static final class FakeAudioProvider implements AudioProvider {
     final Map<String, String> downloadFailures = new HashMap<>();
-    final List<Track> resolveCalls = new ArrayList<>();
+    // resolveOne runs on parallel threads, so the recorder must be thread-safe.
+    final List<Track> resolveCalls = java.util.Collections.synchronizedList(new ArrayList<>());
     Function<Track, TrackResolution> resolveOverride;
 
     @Override
