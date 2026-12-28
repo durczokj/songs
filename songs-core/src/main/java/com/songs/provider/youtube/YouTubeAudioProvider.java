@@ -14,6 +14,8 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -32,12 +34,58 @@ public class YouTubeAudioProvider implements AudioProvider {
   private static final Pattern VIDEO_ID =
       Pattern.compile("\"videoId\"\\s*:\\s*\"([a-zA-Z0-9_-]{11})\"");
 
+  /** Attempts per download when yt-dlp fails with a transient error such as HTTP 403. */
+  static final int MAX_ATTEMPTS = 3;
+
+  private static final Duration DEFAULT_RETRY_BACKOFF = Duration.ofSeconds(2);
+
+  // yt-dlp errors that usually succeed when the same video is retried shortly after
+  // (throttling, flaky network). Anything else is returned to the caller unchanged.
+  private static final Pattern TRANSIENT_ERROR =
+      Pattern.compile(
+          "HTTP Error (403|429|5\\d\\d)|timed out|Connection (reset|refused|aborted)"
+              + "|Temporary failure in name resolution|IncompleteRead|Got error:",
+          Pattern.CASE_INSENSITIVE);
+
+  /** Runs an external command; abstracted so tests can simulate yt-dlp. */
+  interface CommandRunner {
+    CommandResult run(List<String> command, Duration timeout)
+        throws IOException, InterruptedException;
+  }
+
+  record CommandResult(boolean timedOut, int exitCode, String stdout, String stderr) {}
+
+  /** Waits between retries; abstracted so tests do not sleep. */
+  interface Sleeper {
+    void sleep(Duration duration) throws InterruptedException;
+  }
+
   private final HttpClient httpClient;
   private final YtDlpConfig config;
+  private final CommandRunner runner;
+  private final Sleeper sleeper;
+  private final Duration retryBackoff;
 
   public YouTubeAudioProvider(HttpClient httpClient, YtDlpConfig config) {
+    this(
+        httpClient,
+        config,
+        YouTubeAudioProvider::runProcess,
+        duration -> Thread.sleep(duration.toMillis()),
+        DEFAULT_RETRY_BACKOFF);
+  }
+
+  YouTubeAudioProvider(
+      HttpClient httpClient,
+      YtDlpConfig config,
+      CommandRunner runner,
+      Sleeper sleeper,
+      Duration retryBackoff) {
     this.httpClient = httpClient;
     this.config = config;
+    this.runner = runner;
+    this.sleeper = sleeper;
+    this.retryBackoff = retryBackoff;
   }
 
   @Override
@@ -77,6 +125,10 @@ public class YouTubeAudioProvider implements AudioProvider {
     }
   }
 
+  /**
+   * Downloads the resolved link. Transient yt-dlp failures (e.g. HTTP 403 throttling) are retried
+   * on the same link with a growing backoff; this method never picks a different link.
+   */
   @Override
   public DownloadResult downloadOne(TrackResolution resolution, Path outputDir) {
     if (!(resolution instanceof TrackResolution.Resolved resolved)) {
@@ -86,48 +138,47 @@ public class YouTubeAudioProvider implements AudioProvider {
           resolution, "Cannot download an unresolved track: " + failed.error());
     }
     logger.info("Downloading {} to {}", resolved.track(), outputDir);
-
-    List<String> command =
-        List.of(
-            config.binaryPath(),
-            "--quiet",
-            "--no-warnings",
-            "-x",
-            "--audio-format",
-            "mp3",
-            "-o",
-            outputDir.resolve(config.outputTemplate()).toString(),
-            "--print",
-            "after_move:filepath",
-            resolved.ref().url());
+    List<String> command = buildDownloadCommand(resolved.ref().url(), outputDir);
 
     try {
-      Process process = new ProcessBuilder(command).start();
+      for (int attempt = 1; ; attempt++) {
+        CommandResult result = runner.run(command, config.timeout());
 
-      boolean finished = process.waitFor(config.timeout().toSeconds(), TimeUnit.SECONDS);
-      if (!finished) {
-        process.destroyForcibly();
-        logger.warn("yt-dlp timed out for {}", resolved.track());
-        return new DownloadResult.DownloadFailed(
-            resolution, "yt-dlp timed out after " + config.timeout());
-      }
-      if (process.exitValue() != 0) {
-        String stderr = readAll(process.getErrorStream());
-        logger.warn(
-            "yt-dlp failed for {} with exit code {}", resolved.track(), process.exitValue());
-        return new DownloadResult.DownloadFailed(
-            resolution, "yt-dlp exited " + process.exitValue() + ": " + stderr.trim());
-      }
+        if (result.timedOut()) {
+          logger.warn("yt-dlp timed out for {}", resolved.track());
+          return new DownloadResult.DownloadFailed(
+              resolution, "yt-dlp timed out after " + config.timeout());
+        }
 
-      String filePath = lastNonBlankLine(readAll(process.getInputStream()));
-      if (filePath == null) {
-        logger.warn("yt-dlp did not report an output file for {}", resolved.track());
-        return new DownloadResult.DownloadFailed(
-            resolution, "yt-dlp did not report an output file path");
+        if (result.exitCode() == 0) {
+          String filePath = lastNonBlankLine(result.stdout());
+          if (filePath == null) {
+            logger.warn("yt-dlp did not report an output file for {}", resolved.track());
+            return new DownloadResult.DownloadFailed(
+                resolution, "yt-dlp did not report an output file path");
+          }
+          Path outputPath = Path.of(filePath);
+          logger.info("Downloaded {} to {}", resolved.track(), outputPath);
+          return new DownloadResult.Downloaded(resolution, outputPath);
+        }
+
+        String error = "yt-dlp exited " + result.exitCode() + ": " + result.stderr().trim();
+        if (!isTransient(result.stderr()) || attempt == MAX_ATTEMPTS) {
+          logger.warn(
+              "yt-dlp failed for {} with exit code {}", resolved.track(), result.exitCode());
+          return new DownloadResult.DownloadFailed(resolution, error);
+        }
+
+        Duration backoff = retryBackoff.multipliedBy(attempt);
+        logger.info(
+            "yt-dlp hit a transient error for {} (attempt {}/{}); retrying in {}s: {}",
+            resolved.track(),
+            attempt,
+            MAX_ATTEMPTS,
+            backoff.toSeconds(),
+            error);
+        sleeper.sleep(backoff);
       }
-      Path outputPath = Path.of(filePath);
-      logger.info("Downloaded {} to {}", resolved.track(), outputPath);
-      return new DownloadResult.Downloaded(resolution, outputPath);
     } catch (IOException e) {
       logger.warn("Could not start yt-dlp for {}: {}", resolved.track(), e.getMessage());
       return new DownloadResult.DownloadFailed(
@@ -137,6 +188,25 @@ public class YouTubeAudioProvider implements AudioProvider {
       logger.warn("Download interrupted for {}", resolved.track());
       return new DownloadResult.DownloadFailed(resolution, "Interrupted while downloading");
     }
+  }
+
+  private List<String> buildDownloadCommand(String url, Path outputDir) {
+    return List.of(
+        config.binaryPath(),
+        "--quiet",
+        "--no-warnings",
+        "-x",
+        "--audio-format",
+        "mp3",
+        "-o",
+        outputDir.resolve(config.outputTemplate()).toString(),
+        "--print",
+        "after_move:filepath",
+        url);
+  }
+
+  static boolean isTransient(String stderr) {
+    return stderr != null && TRANSIENT_ERROR.matcher(stderr).find();
   }
 
   // Package-private for testing without network.
@@ -156,8 +226,36 @@ public class YouTubeAudioProvider implements AudioProvider {
     return null;
   }
 
-  private static String readAll(InputStream in) throws IOException {
-    return new String(in.readAllBytes(), StandardCharsets.UTF_8);
+  private static CommandResult runProcess(List<String> command, Duration timeout)
+      throws IOException, InterruptedException {
+    Process process = new ProcessBuilder(command).start();
+    // Drain both streams while the process runs so a chatty process cannot block on a full pipe.
+    CompletableFuture<String> stdout = readAsync(process.getInputStream());
+    CompletableFuture<String> stderr = readAsync(process.getErrorStream());
+    if (!process.waitFor(timeout.toSeconds(), TimeUnit.SECONDS)) {
+      process.destroyForcibly();
+      return new CommandResult(true, -1, "", "");
+    }
+    try {
+      return new CommandResult(false, process.exitValue(), stdout.get(), stderr.get());
+    } catch (ExecutionException e) {
+      throw new IOException("Could not read yt-dlp output", e.getCause());
+    }
+  }
+
+  private static CompletableFuture<String> readAsync(InputStream in) {
+    CompletableFuture<String> future = new CompletableFuture<>();
+    // A virtual thread per stream: blocking reads never starve a shared pool.
+    Thread.ofVirtual()
+        .start(
+            () -> {
+              try (in) {
+                future.complete(new String(in.readAllBytes(), StandardCharsets.UTF_8));
+              } catch (IOException e) {
+                future.completeExceptionally(e);
+              }
+            });
+    return future;
   }
 
   private static String lastNonBlankLine(String text) {

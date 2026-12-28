@@ -25,9 +25,10 @@ class YouTubeAudioProviderIntegrationTest {
 
     YouTubeAudioProvider provider = new YouTubeAudioProvider(null, new YtDlpConfig());
     Track track = new Track("99 Luftballons", "Nena", null, null, null);
+    // Fpu5a0Bl8eY (the old fixture) is no longer playable from every region; TMSlTQmDLx4 is.
     TrackResolution resolution =
         new TrackResolution.Resolved(
-            track, new AudioRef("youtube", "https://www.youtube.com/watch?v=Fpu5a0Bl8eY"));
+            track, new AudioRef("youtube", "https://www.youtube.com/watch?v=TMSlTQmDLx4"));
 
     DownloadResult result = provider.downloadOne(resolution, tempDir);
 
