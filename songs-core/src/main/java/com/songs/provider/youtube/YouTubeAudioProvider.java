@@ -12,8 +12,10 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -46,6 +48,17 @@ public class YouTubeAudioProvider implements AudioProvider {
           "HTTP Error (403|429|5\\d\\d)|timed out|Connection (reset|refused|aborted)"
               + "|Temporary failure in name resolution|IncompleteRead|Got error:",
           Pattern.CASE_INSENSITIVE);
+
+  // yt-dlp errors meaning this particular video will not play for us; a different video might.
+  private static final Pattern SOURCE_UNAVAILABLE_ERROR =
+      Pattern.compile(
+          "Video unavailable|This video is not available|Private video|has been removed"
+              + "|not made this video available in your country|available to this channel's members"
+              + "|Sign in to confirm your age",
+          Pattern.CASE_INSENSITIVE);
+
+  /** How many top search results {@link #resolveOne(Track, Set)} may choose from. */
+  static final int MAX_RESULTS_CONSIDERED = 3;
 
   /** Runs an external command; abstracted so tests can simulate yt-dlp. */
   interface CommandRunner {
@@ -95,6 +108,15 @@ public class YouTubeAudioProvider implements AudioProvider {
 
   @Override
   public TrackResolution resolveOne(Track track) {
+    return resolveOne(track, Set.of());
+  }
+
+  /**
+   * Picks the highest-ranked search result not in {@code excluding}. Only the top {@link
+   * #MAX_RESULTS_CONSIDERED} results are considered, because lower ones are often unrelated videos.
+   */
+  @Override
+  public TrackResolution resolveOne(Track track, Set<AudioRef> excluding) {
     String query = buildSearchQuery(track);
     logger.debug("Searching YouTube for {}", query);
     try {
@@ -112,13 +134,20 @@ public class YouTubeAudioProvider implements AudioProvider {
                   "query",
                   query));
       String response = httpClient.post(INNERTUBE_SEARCH_URL, jsonPayload, SEARCH_TIMEOUT);
-      String videoUrl = extractFirstWatchUrl(response);
-      if (videoUrl == null) {
+      List<String> videoUrls = extractWatchUrls(response, MAX_RESULTS_CONSIDERED);
+      if (videoUrls.isEmpty()) {
         logger.warn("No YouTube video found for {}", track);
         return new TrackResolution.Failed(track, "No YouTube video found");
       }
-      logger.debug("Resolved {} to {}", track, videoUrl);
-      return new TrackResolution.Resolved(track, new AudioRef(name(), videoUrl));
+      for (String videoUrl : videoUrls) {
+        AudioRef ref = new AudioRef(name(), videoUrl);
+        if (!excluding.contains(ref)) {
+          logger.debug("Resolved {} to {}", track, videoUrl);
+          return new TrackResolution.Resolved(track, ref);
+        }
+      }
+      logger.warn("No other YouTube video found for {}", track);
+      return new TrackResolution.Failed(track, "No other YouTube video found");
     } catch (IOException e) {
       logger.warn("YouTube search failed for {}: {}", track, e.getMessage());
       return new TrackResolution.Failed(track, "Search failed: " + e.getMessage());
@@ -166,7 +195,11 @@ public class YouTubeAudioProvider implements AudioProvider {
         if (!isTransient(result.stderr()) || attempt == MAX_ATTEMPTS) {
           logger.warn(
               "yt-dlp failed for {} with exit code {}", resolved.track(), result.exitCode());
-          return new DownloadResult.DownloadFailed(resolution, error);
+          DownloadResult.Reason reason =
+              isSourceUnavailable(result.stderr())
+                  ? DownloadResult.Reason.SOURCE_UNAVAILABLE
+                  : DownloadResult.Reason.OTHER;
+          return new DownloadResult.DownloadFailed(resolution, error, reason);
         }
 
         Duration backoff = retryBackoff.multipliedBy(attempt);
@@ -209,6 +242,10 @@ public class YouTubeAudioProvider implements AudioProvider {
     return stderr != null && TRANSIENT_ERROR.matcher(stderr).find();
   }
 
+  static boolean isSourceUnavailable(String stderr) {
+    return stderr != null && SOURCE_UNAVAILABLE_ERROR.matcher(stderr).find();
+  }
+
   // Package-private for testing without network.
   static String buildSearchQuery(Track track) {
     return track.title() + " " + track.artist() + " official audio";
@@ -216,14 +253,21 @@ public class YouTubeAudioProvider implements AudioProvider {
 
   // Package-private so the fixture-based test can exercise it without network.
   static String extractFirstWatchUrl(String content) {
+    List<String> urls = extractWatchUrls(content, 1);
+    return urls.isEmpty() ? null : urls.get(0);
+  }
+
+  /** Distinct watch URLs in search-result order, at most {@code limit}. */
+  static List<String> extractWatchUrls(String content, int limit) {
     if (content == null || content.isBlank()) {
-      return null;
+      return List.of();
     }
+    Set<String> ids = new LinkedHashSet<>();
     Matcher videoIdMatcher = VIDEO_ID.matcher(content);
-    if (videoIdMatcher.find()) {
-      return BASE_URL + "/watch?v=" + videoIdMatcher.group(1);
+    while (ids.size() < limit && videoIdMatcher.find()) {
+      ids.add(videoIdMatcher.group(1));
     }
-    return null;
+    return ids.stream().map(id -> BASE_URL + "/watch?v=" + id).toList();
   }
 
   private static CommandResult runProcess(List<String> command, Duration timeout)

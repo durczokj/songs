@@ -7,7 +7,7 @@ import com.songs.model.DownloadResult;
 import com.songs.model.Playlist;
 import com.songs.model.RemoveResult;
 import com.songs.model.Track;
-import com.songs.model.TrackResolution;
+import com.songs.provider.AudioFetcher;
 import com.songs.provider.AudioProvider;
 import com.songs.repository.PlaylistReader;
 import com.songs.repository.PlaylistWriter;
@@ -28,10 +28,9 @@ public final class LocalPlaylistRepository implements PlaylistReader, PlaylistWr
   private static final int DEFAULT_CONCURRENCY = 4;
   private static final Logger logger = LoggerFactory.getLogger(LocalPlaylistRepository.class);
 
-  private final AudioProvider audioProvider;
   private final TagReader tagReader;
   private final TrackMatcher matcher;
-  private final int concurrency;
+  private final AudioFetcher fetcher;
 
   public LocalPlaylistRepository(AudioProvider audioProvider, TagReader tagReader) {
     this(audioProvider, tagReader, new ExactTrackMatcher(), DEFAULT_CONCURRENCY);
@@ -42,10 +41,9 @@ public final class LocalPlaylistRepository implements PlaylistReader, PlaylistWr
     if (concurrency < 1) {
       throw new IllegalArgumentException("concurrency must be >= 1");
     }
-    this.audioProvider = audioProvider;
     this.tagReader = tagReader;
     this.matcher = matcher;
-    this.concurrency = concurrency;
+    this.fetcher = new AudioFetcher(audioProvider, concurrency);
   }
 
   @Override
@@ -94,9 +92,7 @@ public final class LocalPlaylistRepository implements PlaylistReader, PlaylistWr
           .toList();
     }
 
-    List<TrackResolution> resolutions = audioProvider.resolveMany(tracks, concurrency);
-    List<DownloadResult> downloads =
-        audioProvider.downloadMany(resolutions, directory, concurrency);
+    List<DownloadResult> downloads = fetcher.fetch(tracks, directory);
 
     List<AddResult> results = new ArrayList<>(tracks.size());
     for (int i = 0; i < tracks.size(); i++) {

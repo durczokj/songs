@@ -10,6 +10,7 @@ import com.songs.model.Track;
 import com.songs.model.TrackResolution;
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.List;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
@@ -39,6 +40,25 @@ class YouTubeAudioProviderIntegrationTest {
         "downloaded file should exist on disk");
     assertTrue(
         downloaded.outputPath().toString().endsWith(".mp3"), "downloaded file should be an mp3");
+  }
+
+  @Test
+  void fetcherFallsBackWhenTheTopSearchResultIsUnavailable(
+      @org.junit.jupiter.api.io.TempDir Path tempDir) {
+    assumeTrue(isYtDlpAvailable(), "yt-dlp is not installed on this machine");
+
+    // Its top search result (Fpu5a0Bl8eY) is not playable from every region; if it is from
+    // yours, this still passes, it just will not exercise the fallback.
+    YouTubeAudioProvider provider =
+        new YouTubeAudioProvider(new com.songs.http.JdkHttpClient(), new YtDlpConfig());
+    Track track = new Track("99 Luftballons", "Nena", null, null, null);
+
+    List<DownloadResult> results =
+        new com.songs.provider.AudioFetcher(provider, 1).fetch(List.of(track), tempDir);
+
+    DownloadResult.Downloaded downloaded =
+        assertInstanceOf(DownloadResult.Downloaded.class, results.get(0));
+    assertTrue(java.nio.file.Files.isRegularFile(downloaded.outputPath()));
   }
 
   private static boolean isYtDlpAvailable() {
